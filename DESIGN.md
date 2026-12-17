@@ -9,6 +9,14 @@ Numbers marked **assumed** are inputs you should replace with your own.
 The 8→32 GPU results (42% MFU, 88% scaling efficiency) come from the
 original multi-node run, not from this machine.
 
+**What is built versus designed:**
+
+| Part | Status |
+|---|---|
+| Part 1–2: training framework, serving engine | **Built.** Run and tested on one A40; parallel correctness tested on CPU (4 processes). Multi-node execution is **not validated here**. |
+| Part 3: 50,000 users | **Designed.** A capacity plan and architecture, not an implemented or load-tested system. |
+| Part 4: 5,00,000 users | **Designed.** Same. |
+
 ---
 
 ## Part 1. Training: 8 → 32 GPUs
@@ -55,6 +63,15 @@ The model and optimiser state have to be split across GPUs. There are three ways
 
 **Correctness check (measured):** `tests/test_parallel_equivalence.py` runs dp2×tp2, dp4, and tp4 against a single unsharded model. All runs give the same loss and gradient norm, so the parallel plan changes speed, not math.
 
+**What that check does *not* cover.** The test runs on CPU processes over gloo. On one machine with one GPU, none of the following has been validated:
+
+- NCCL collectives on real GPUs, and NVLink for the TP groups.
+- Inter-node communication over InfiniBand/RoCE, and whether its bandwidth is enough to hide FSDP traffic.
+- `scripts/launch_slurm.sh` on a real 4-node allocation.
+- Distributed checkpoint save and restore across nodes, including restarting after a node failure.
+
+Run the 8- and 32-GPU benchmarks (README) and one kill-and-resume test on the cluster before relying on any multi-node number.
+
 ### 1.4 Overlap: hiding communication behind compute
 
 Scaling efficiency below 100% is communication that compute did not hide. The levers, in the order to try them:
@@ -86,6 +103,8 @@ Scaling efficiency below 100% is communication that compute did not hide. The le
 | 2 | none | no | 5,092 | 30.7% | 38.4 GiB |
 | **8** | **full** | **yes** | **7,776** | **46.9%** | 27.9 GiB |
 
+These are **single-GPU** numbers. On one GPU there is no inter-GPU communication, so they are an upper bound on what the same settings give at 32 GPUs, not a prediction of it.
+
 What this shows:
 - Micro-batch is the biggest single lever: 24% → 37% MFU.
 - `torch.compile` adds another 10 points, from 37% to 47%, by fusing the small element-wise kernels (norms, RoPE, SiLU).
@@ -110,6 +129,17 @@ A GPU generating one token for one user is mostly idle: decode reads all the wei
 | No batching | One request at a time | ~1 request/s per GPU |
 | Static batching | Wait for N requests, run them together to completion | Short requests wait for the longest one; new requests wait for the whole batch |
 | **Continuous batching** (`serve/engine.py`) | Fixed pool of KV-cache slots; new requests join between decode steps; finished ones leave immediately | — this is what vLLM, SGLang and TensorRT-LLM do |
+
+Four different numbers describe serving speed, and they move in different directions as load rises:
+
+| Metric | Meaning | Who feels it |
+|---|---|---|
+| **Aggregate output throughput** | Output tokens/s summed over all users on one GPU | The operator (cost per token) |
+| **TTFT** (time to first token) | Request sent → first token back; includes queueing and prefill | Each user: how long before text appears |
+| **ITL / time per output token** | Gap between consecutive tokens for one request | Each user: how fast text streams |
+| **Per-request generation speed** | 1 ÷ ITL, tokens/s for one request | Each user |
+
+High aggregate throughput can coexist with poor per-user latency: at 128 users below, aggregate throughput is 3,569 tok/s while each user waits 2.3 s (p95) for the first token and receives about 38 tokens/s.
 
 **Measured** (`serve/bench.py`: 1B model, A40, 512-token prompts, 128-token outputs, closed loop):
 
@@ -137,6 +167,16 @@ Choose these before sizing anything:
 | Availability | 99.9% (≈ 43 min/month down) | Realistic for a product at this stage |
 
 From the table, **32 concurrent requests per A40** meets the SLO with headroom (TTFT p95 0.6 s, 17.5 ms/token) and serves **≈ 12.5 req/s per GPU**. Plan at 70% of that, which gives **≈ 9 req/s per GPU**, to absorb bursts.
+
+**9 req/s per GPU is not a property of the GPU.** It holds only for this combination:
+
+- **Model:** 1B parameters, bf16, random weights.
+- **Requests:** 512-token prompts and 128-token outputs.
+- **Engine and batching:** this repo's engine at 32 concurrent requests.
+- **Latency target:** the SLO above.
+- **GPU:** one A40.
+
+Change any of these and the number changes. Longer outputs, a bigger model, a stricter TTFT target, or a different engine (vLLM) all give a different figure. Re-measure with `serve/bench.py` for the real model and traffic before sizing.
 
 ### 2.3 Capacity formula
 
@@ -172,9 +212,34 @@ For a bigger model, rerun `serve/bench.py` with that model on the target GPU and
 | Peak req/s (3×) | ≈ **17** |
 | In-flight at peak | 17 × ~2.5 s ≈ **45 requests** |
 | GPUs for peak traffic | 17 ÷ 9 ≈ 1.9 → **2** |
-| **GPUs to deploy** | **3** (2 for traffic + 1 spare, N+1) |
+| **GPUs to deploy** | **3, all serving traffic** (N+1) |
+
+All three GPUs are active; none sits idle as a cold spare. N+1 means the pool still meets peak demand with any one GPU down:
+
+| GPUs healthy | Planned capacity | Peak demand 17 req/s |
+|---|---|---|
+| 3 | 27 req/s | met; each GPU runs at ~6 req/s, well inside the SLO |
+| 2 (one failed, or one being deployed) | 18 req/s | met, with little headroom |
+| 1 | 9 req/s | **not met**: admission control rejects the excess (429) to protect latency for admitted users |
 
 At this size the system is small and the main risk is operational. A crashed GPU must not take the product down, and a bad deploy must not reach every user at once.
+
+### 3.1a GPU health management
+
+The routing layer only works if it knows which GPUs are healthy. A **worker manager** (a small service, or Kubernetes readiness probes plus the router's own checks) owns this:
+
+1. **Registration:** a replica joins the routing pool only after its weights are loaded and a test generation succeeds (readiness, not just "process is up").
+2. **Health checks:**
+   - liveness: `/health`, which reports whether the engine loop is alive
+   - readiness: a tiny generation every few seconds
+   - load signals from `/metrics`: queue depth and active slots
+3. **Removal:** after N failed checks, or a CUDA/NCCL error, or a stuck engine loop (no decode steps while requests are queued), the router stops sending new requests to that replica.
+4. **In-flight requests on a failed GPU:**
+   - **No token streamed yet:** retry transparently on another replica. Safe, because nothing reached the user.
+   - **Tokens already streamed:** the KV cache is lost with the GPU and cannot be moved. Resume on another replica by prefilling *prompt + tokens already sent* and continuing; or end the stream with a retryable error and let the client resend. Resuming costs one extra prefill, and with greedy decoding the continuation is identical.
+   - **Retry budget:** at most one retry per request, so a bad request that crashes GPUs cannot take down the whole pool.
+5. **Queue redistribution:** requests still waiting in the failed replica's queue go back to the router and are re-assigned by least-outstanding-requests.
+6. **Recovery:** restart the process (or replace the node), reload weights, pass readiness, rejoin the pool. Alert if a replica fails repeatedly.
 
 ### 3.2 Architecture
 
@@ -229,7 +294,23 @@ At this size the system is small and the main risk is operational. A crashed GPU
 | Peak req/s (3×) | ≈ **174** |
 | In-flight at peak | ≈ **430 requests** |
 | GPUs for peak traffic | 174 ÷ 9 ≈ **20** |
-| **GPUs to deploy** | **2 regions × 14 GPUs = 28** at peak (each region can take ~70% of global peak if the other fails; scale down at night) |
+
+**Regional redundancy is a business decision with two valid answers.** Sizing each region for only part of the traffic means a region outage is a *partial* outage, not a failover:
+
+| Option | GPUs at peak | Normal operation | If one region fails at peak |
+|---|---|---|---|
+| **A. Full failover** | 2 × 20 = **40** (+1 per region for N+1 inside the surviving region → 42) | Each region ~50% loaded | Surviving region serves **100%** of traffic within SLO |
+| **B. Degraded failover** | 2 × 14 = **28** | Each region ~70% loaded | Surviving region serves **~70%** of peak traffic; the other ~30% is shed by priority (free tier throttled or rejected first, paid tier kept) |
+
+Option A costs about 43% more GPUs at peak to cover an event that is rare and usually short. Option B is cheaper but must be designed and tested as a real mode: priority admission, clear "high demand" responses, and alerts.
+
+**Recommendation:** start with **B (28 GPUs)** plus three mitigations:
+
+1. **Off-peak outages lose nothing.** A region failing outside peak hours sheds nothing, because 14 GPUs cover more than off-peak demand.
+2. **Autoscale the survivor.** During an outage, scale the surviving region toward 20 GPUs, with reserved capacity or a capacity agreement so GPUs are actually obtainable during a cloud-wide incident.
+3. **Move to A when the business requires it.** That happens when an outage hitting 30% of users at peak is unacceptable, for example under paid SLAs.
+
+Whichever option is chosen must be written in the SLO, so "two regions" is not mistaken for full redundancy.
 
 GPUs now dominate cost, so efficiency work pays for itself. Every 10% more req/s per GPU saves about 2–3 GPUs.
 
@@ -237,9 +318,10 @@ GPUs now dominate cost, so efficiency work pays for itself. Every 10% more req/s
 
 | Area | Choice at 5 lakh | Why it is needed now |
 |---|---|---|
-| **Regions** | 2 regions, active-active, GeoDNS / anycast routing; each sized for ~70% of global peak | A region outage must not be a full outage; users also get lower network latency |
-| **Autoscaling** | Scale on **queue depth and KV-cache utilisation**, not CPU; keep a **warm pool** of 2–3 GPUs per region with weights preloaded | Daily traffic swings ~3×, so a fixed peak-sized fleet wastes ~half its GPU-hours. Cold start takes minutes, so scale ahead of demand |
-| **Prefix caching + cache-aware routing** | Route a conversation to the replica that already holds its prefix in KV cache (consistent hashing on conversation id) | Multi-turn chats resend the whole history; reusing cached prefixes cuts prefill work and TTFT sharply |
+| **Regions** | 2 regions, active-active; sized by Option A or B above | A region outage must not be a full outage; users also get lower network latency |
+| **Global traffic manager** | A global load balancer (anycast or DNS-based with health checks) that: sends users to the nearest healthy region; health-checks each region end to end (a real generation, not just a ping); moves traffic away within ~1 minute of a regional failure; enforces a **per-region capacity cap**, so a failover doesn't overload the survivor beyond what its admission control can shed cleanly | Two regions give no availability without something that detects a failure and moves traffic |
+| **Autoscaling** | Scale on several signals together: **queue wait time** (age of the oldest request, which matters more than queue length), **TTFT p95**, active sequences per GPU, **KV-cache utilisation**, request arrival rate (to scale *ahead* of a ramp), and GPU utilisation as a sanity check. Keep a **warm pool** of 2–3 GPUs per region with weights preloaded | Queue length alone misleads: 50 short requests and 50 long ones are very different loads. Daily traffic swings ~3×, so a fixed peak-sized fleet wastes ~half its GPU-hours. Cold start takes minutes, so scale ahead of demand |
+| **Prefix caching + cache-aware routing** | Route a conversation to the replica that already holds its prefix in KV cache (consistent hashing on conversation id), with fallback below | Multi-turn chats resend the whole history; reusing cached prefixes cuts prefill work and TTFT sharply |
 | **Prefill/decode disaggregation** | Optional: separate prefill GPUs and decode GPUs (vLLM/SGLang/Dynamo support it) | At this scale, prompt-heavy traffic makes prefill bursts hurt decode latency; separating them makes TTFT and time-per-token independently tunable |
 | **Quantization** | FP8 weights (and KV cache) on GPUs that support it (H100/L40S class), after an eval check | Typically ~1.5–2× more throughput per GPU; must pass the same quality evals before rollout |
 | **Speculative decoding** | A small draft model proposes tokens, the main model verifies several at once | Cuts time per token at low/medium load; validate the gain on real traffic |
@@ -250,6 +332,24 @@ GPUs now dominate cost, so efficiency work pays for itself. Every 10% more req/s
 | **GPU mix** | Benchmark A40 vs L40S vs H100 per **cost per 1M output tokens**, not per GPU-hour | A faster, pricier GPU is often cheaper per token at high utilisation |
 | **Safety and abuse** | Input/output filters, per-account anomaly detection, CAPTCHA/proof-of-work on suspicious signups | At this size, scripted abuse is a real share of traffic and cost |
 | **On-call** | SLO-based alerts (error-budget burn), runbooks, load tests before launches | 99.9% across two regions needs a practised response |
+
+### 4.2a Conversation history versus KV cache
+
+Cache-aware routing depends on keeping two different things apart:
+
+| | Conversation history | KV cache |
+|---|---|---|
+| What it is | The text (tokens) of all turns | The model's internal attention state for those tokens |
+| Where it lives | PostgreSQL / database, replicated | GPU memory of one replica |
+| Durability | Durable: the source of truth | Transient: lost on restart, eviction, failover, or deploy |
+| Can it be rebuilt? | — | Yes, always: prefill the history again |
+
+So the KV cache is only an optimisation, and every request must work without it. The fallback rules:
+
+- **Preferred replica unhealthy or full:** route to another replica in the region, which rebuilds the KV cache by prefilling the history from the database. The cost is a slower first token for that turn, not an error.
+- **Conversation moves to another region** (failover, or the user travels): same rule, because history is replicated across regions while KV cache is not.
+- **KV cache evicted under memory pressure:** same rule. Engines like vLLM detect a missing prefix and prefill it again automatically.
+- **Consistent hashing:** use it, so adding or removing a replica remaps only ~1/N of conversations instead of all of them.
 
 ### 4.3 Architecture at 5 lakh
 
@@ -303,5 +403,7 @@ and FP8 usually raise tokens per GPU-hour, so measure them the same way.
 | Training | Prefetch, last block unsharded, grad sync on last micro-step | Hide communication, which is where 8→32 scaling efficiency is lost |
 | Training | Distributed checkpoints, export to one file | Fast restarts; single artifact for serving |
 | Serving | Continuous batching engine (vLLM/SGLang in production) | ~50× throughput over one-at-a-time |
-| 50k users | 3 GPUs (N+1), one region, fixed pool, least-loaded routing, chunked prefill, streaming | Small fleet: keep it simple and reliable |
-| 5 lakh users | ~28 GPUs over 2 active-active regions, autoscaling with warm pool, prefix-cache routing, FP8, priority tiers, canary rollouts | GPU cost and failure blast radius now dominate |
+| 50k users | 3 GPUs, all serving (N+1), one region, fixed pool, least-loaded routing, worker manager for health checks and failover, chunked prefill, streaming | Small fleet: keep it simple and reliable |
+| 5 lakh users | 2 active-active regions behind a global traffic manager: **28 GPUs with degraded failover** (~70% of peak served if a region fails) or **40–42 GPUs for full failover**; autoscaling on queue wait, TTFT and KV use with a warm pool; cache-aware routing that falls back to rebuilding KV from stored history; FP8, priority tiers, canary rollouts | GPU cost and failure blast radius now dominate |
+
+All GPU counts rest on the measured ≈ 9 req/s per A40 for a 1B model, 512/128-token requests and this SLO (§2.2), plus the assumed traffic profile. Re-measure before using them for a different model or workload.
