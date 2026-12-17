@@ -87,6 +87,14 @@ Scaling efficiency below 100% is communication that compute did not hide. The le
 
 **Rule:** fix the *global* batch (in tokens) for convergence, then choose micro-batch and grad-accum for speed.
 
+**Enforced in code** (`scale/schedule.py`, `--global-batch-tokens`):
+
+- **Derived grad-accum.** grad-accum is computed as global ÷ (micro-batch × dp × seq_len), with a clear error if the numbers don't divide. Going from 8 to 32 GPUs, or changing micro-batch, changes how the batch is computed, never what the model trains on.
+- **Measured:** micro-batch 8 and micro-batch 2 at the same 65,536-token global batch give the same gradient norm at every step (0.30, 0.14, 0.10, 0.08, 0.08), losses equal to 3–4 decimals, and a 4× difference in speed.
+- **LR schedule:** linear warmup, then cosine decay to a minimum.
+- **LR rescaling.** If the global batch changes on purpose, `--lr-reference-batch-tokens` rescales the peak LR (square-root rule by default).
+- **Resume check.** Checkpoints record the global batch and peak LR. A resume with a different batch prints a warning, and states whether the LR was rescaled or left unchanged.
+
 - **Bigger micro-batch → bigger matmuls → higher MFU,** until memory runs out.
 - **Activation checkpointing** recomputes the forward pass in backward. That costs about 30% more compute but frees memory for a bigger micro-batch, and the bigger batch usually wins.
 - **When going from 8 to 32 GPUs** at the same global batch, cut grad-accum by 4×. If grad-accum is already 1, either accept a larger global batch (and retune LR) or use TP to cut the data-parallel degree.
@@ -109,6 +117,18 @@ What this shows:
 - Micro-batch is the biggest single lever: 24% → 37% MFU.
 - `torch.compile` adds another 10 points, from 37% to 47%, by fusing the small element-wise kernels (norms, RoPE, SiLU).
 - Skipping activation checkpointing did *not* pay off here. It saves recompute but caps the micro-batch at 2.
+
+### 1.5a Data loading
+
+At 32 GPUs each GPU needs a new batch every step; if the CPU can't build it in time, GPUs wait and MFU drops for a reason that is easy to miss.
+
+- **Worker processes** (`--loader-workers`, default 2) build batches in parallel, using PyTorch's `DataLoader`. Each worker reads a disjoint slice of its data-parallel rank's data, with no duplicates (tested).
+- **Pinned memory** makes the host-to-device copy asynchronous.
+- **`data_wait_frac`**, logged every run, is the share of step time spent waiting for data. Above ~2% means the loader is the bottleneck: add workers or use faster storage.
+
+**Measured on this machine, loading is not a bottleneck:** data wait is 0.1% without workers and 0.0% with them, and throughput is the same.
+
+**A thread was the wrong fix.** A first version loaded data on a background *thread*. It made training **~3% slower**, because the loader thread and the training thread compete for Python's GIL. Worker processes avoid that.
 
 ### 1.6 Checkpointing and failure
 
@@ -165,6 +185,12 @@ Choose these before sizing anything:
 | TTFT p95 (time to first token) | ≤ 1 s | With streaming, this is the wait the user notices |
 | Time per output token p50 | ≤ 30 ms (≈ 33 tok/s) | Faster than people read |
 | Availability | 99.9% (≈ 43 min/month down) | Realistic for a product at this stage |
+
+**KV-cache memory is checked before it is allocated** (`plan_kv_slots` in `serve/engine.py`):
+
+- **What is checked:** slots × max length × KV bytes per token, plus prefill/decode workspace and a 10% reserve, against free GPU memory after the weights are loaded. A configuration that doesn't fit is refused with the maximum that does.
+- **Measured:** 64 slots × 128k tokens needs 263 GiB, but 41 GiB is free, so at most 7 slots fit.
+- **Memory is not the limit that matters here.** On the A40, memory allows 256 slots of 640 tokens, but latency breaks the SLO well before that. The server therefore defaults to the SLO operating point, 32 slots; `--max-slots 0` means "as many as memory allows".
 
 From the table, **32 concurrent requests per A40** meets the SLO with headroom (TTFT p95 0.6 s, 17.5 ms/token) and serves **≈ 12.5 req/s per GPU**. Plan at 70% of that, which gives **≈ 9 req/s per GPU**, to absorb bursts.
 
@@ -402,6 +428,9 @@ and FP8 usually raise tokens per GPU-hour, so measure them the same way.
 | Training | Micro-batch up, full activation checkpointing, `torch.compile` | Measured 24% → 47% MFU on one A40 |
 | Training | Prefetch, last block unsharded, grad sync on last micro-step | Hide communication, which is where 8→32 scaling efficiency is lost |
 | Training | Distributed checkpoints, export to one file | Fast restarts; single artifact for serving |
+| Training | Global batch fixed in tokens (grad-accum derived), LR warmup + cosine, LR rescaled and resume checked if the batch changes | Hardware layout must never change what the model learns |
+| Training | DataLoader worker processes, pinned memory, data-wait logged | Loader bottlenecks become visible; threads lost ~3% to the GIL |
+| Serving | KV-cache size checked against free GPU memory at startup; default slots set by the latency SLO, not memory | Fail fast on impossible configs; memory allows 8× more slots than latency does |
 | Serving | Continuous batching engine (vLLM/SGLang in production) | ~50× throughput over one-at-a-time |
 | 50k users | 3 GPUs, all serving (N+1), one region, fixed pool, least-loaded routing, worker manager for health checks and failover, chunked prefill, streaming | Small fleet: keep it simple and reliable |
 | 5 lakh users | 2 active-active regions behind a global traffic manager: **28 GPUs with degraded failover** (~70% of peak served if a region fails) or **40–42 GPUs for full failover**; autoscaling on queue wait, TTFT and KV use with a warm pool; cache-aware routing that falls back to rebuilding KV from stored history; FP8, priority tiers, canary rollouts | GPU cost and failure blast radius now dominate |

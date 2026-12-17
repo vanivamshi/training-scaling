@@ -1,12 +1,12 @@
 #!/bin/bash
 # Multi-node launch: N nodes x 8 GPUs, one torchrun per node.
 #
-#   sbatch --nodes=1 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --grad-accum 4 --tag n8
-#   sbatch --nodes=4 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --grad-accum 1 --tag n32
+#   sbatch --nodes=1 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --global-batch-tokens 1048576 --tag n8
+#   sbatch --nodes=4 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --global-batch-tokens 1048576 --tag n32
 #
-# Weak scaling (fixed per-GPU work) keeps micro-batch and grad-accum the same
-# per GPU; strong scaling (fixed global batch) divides grad-accum by the
-# node count, as in the second line (4 -> 1 when going 8 -> 32 GPUs).
+# --global-batch-tokens keeps training identical across node counts: grad-accum
+# is derived (32 on 8 GPUs, 8 on 32 GPUs). Use --grad-accum instead only for
+# weak-scaling throughput benchmarks where the global batch may grow.
 #
 #SBATCH --job-name=scale
 #SBATCH --gpus-per-node=8

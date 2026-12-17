@@ -87,7 +87,11 @@ def main() -> None:
     ap.add_argument("--ckpt", default=None, help="exported .pt; omit for random weights")
     ap.add_argument("--vocab-size", type=int, default=128_256)
     ap.add_argument("--max-len", type=int, default=2048)
-    ap.add_argument("--max-slots", type=int, default=64)
+    ap.add_argument("--max-slots", type=int, default=32,
+                    help="concurrent requests per GPU. Default 32: the latency (SLO) operating point "
+                         "measured in DESIGN.md, which is far below what memory allows. "
+                         "0 = as many as fit in free GPU memory (max throughput, worse latency). "
+                         "Always checked against free GPU memory at startup.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()

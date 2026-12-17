@@ -21,7 +21,8 @@ scale/
   parallel.py   2D mesh (dp, tp); TP plan with sequence + loss parallelism; FSDP2 with prefetch
   train.py      training/benchmark loop: MFU, tok/s/GPU, memory, DCP checkpoint + resume
   flops.py      FLOPs per token and GPU peak table for MFU
-  data.py       synthetic or memmap token batches, indexed by data-parallel rank
+  data.py       synthetic or memmap tokens; DataLoader worker processes + pinned memory; data-wait timing
+  schedule.py   global batch → grad-accum; LR warmup + cosine; LR rescaling for a changed batch
 serve/
   engine.py     continuous batching: KV-cache slots, per-request positions, admit between steps
   server.py     HTTP API (stdlib): /generate, /health, /metrics
@@ -33,6 +34,7 @@ scripts/
 tests/
   test_parallel_equivalence.py  dp/tp splits give the same loss and gradients as one GPU
   test_engine.py                continuous batching gives the same tokens as naive decoding
+  test_fixes.py                 global batch, LR schedule, data loader, KV-memory check
 ```
 
 ## Run
@@ -43,19 +45,23 @@ pip install -r requirements.txt
 # Single GPU benchmark (1B model)
 python -m scale.train --model 1b --seq-len 4096 --micro-batch 8 --ac full --compile --steps 20
 
-# One node, 8 GPUs: dp 4 × tp 2
-torchrun --nproc_per_node 8 -m scale.train --model 8b --tp 2 --micro-batch 2 --grad-accum 4 --tag n8
+# One node, 8 GPUs: dp 4 × tp 2. The global batch is fixed in tokens;
+# grad-accum is derived from it (here 1M / (2 × 4 × 4096) = 32).
+torchrun --nproc_per_node 8 -m scale.train --model 8b --tp 2 --micro-batch 2 --global-batch-tokens 1048576 --tag n8
 
-# Four nodes, 32 GPUs: dp 16 × tp 2, same global batch (grad-accum 4 → 1)
-sbatch --nodes=4 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --grad-accum 1 --tag n32
+# Four nodes, 32 GPUs: dp 16 × tp 2. Same command, same global batch;
+# grad-accum becomes 8 automatically, so training is unchanged.
+sbatch --nodes=4 scripts/launch_slurm.sh --model 8b --tp 2 --micro-batch 2 --global-batch-tokens 1048576 --tag n32
 
 # Scaling efficiency vs the 8-GPU run
 python scripts/scaling_report.py results/bench.jsonl --baseline-world 8
 
 # Train with checkpoints, export, serve
-python -m scale.train --model 1b --data tokens.bin --steps 1000 --ckpt-dir runs/ckpt --save-every 200
+# (LR: warmup then cosine; --lr-reference-batch-tokens rescales it if the global batch changes)
+python -m scale.train --model 1b --data tokens.bin --global-batch-tokens 262144 --lr 3e-4 \
+    --steps 1000 --ckpt-dir runs/ckpt --save-every 200 --loader-workers 2
 python scripts/export_checkpoint.py runs/ckpt exported.pt
-python -m serve.server --preset 1b --ckpt exported.pt --port 8000
+python -m serve.server --preset 1b --ckpt exported.pt --port 8000   # --max-slots 32 default; checked against GPU memory
 curl -s localhost:8000/generate -d '{"prompt": "def add(a, b):", "max_new_tokens": 32}'
 
 # Serving capacity on your GPU (input to the capacity plan in DESIGN.md)

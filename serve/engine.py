@@ -40,12 +40,64 @@ class Request:
     error: str | None = None
 
 
+def kv_bytes_per_slot(cfg, max_len: int, dtype=torch.bfloat16) -> int:
+    """K and V for every layer, for one request of up to max_len tokens."""
+    elem = torch.empty((), dtype=dtype).element_size()
+    return 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim * max_len * elem
+
+
+def workspace_bytes(cfg, max_slots: int, max_len: int, dtype=torch.bfloat16) -> int:
+    """Rough peak of temporary tensors outside the KV cache: one prefill of
+    max_len tokens (hidden, q/k/v, SwiGLU intermediates) and one decode step's
+    fp32 logits + softmax for every slot."""
+    elem = torch.empty((), dtype=dtype).element_size()
+    prefill = max_len * (6 * cfg.dim + 3 * cfg.ffn_dim) * elem
+    decode_logits = max_slots * cfg.vocab_size * 4 * 3
+    return prefill + decode_logits
+
+
+def plan_kv_slots(cfg, max_len: int, requested: int, free_bytes: int, total_bytes: int,
+                  dtype=torch.bfloat16, cap: int = 256) -> int:
+    """Check the KV cache fits in free GPU memory; requested=0 picks the most that fits.
+
+    Keeps a safety reserve (10% of the GPU, at least 1 GiB) for the CUDA
+    context, allocator fragmentation and kernels' own scratch space.
+    """
+    per_slot = kv_bytes_per_slot(cfg, max_len, dtype)
+    reserve = max(1 << 30, total_bytes // 10)
+
+    def need(n):
+        return n * per_slot + workspace_bytes(cfg, n, max_len, dtype) + reserve
+
+    fits = 0
+    while fits < cap and need(fits + 1) <= free_bytes:
+        fits += 1
+    if requested == 0:
+        if fits == 0:
+            raise MemoryError(f"not even one KV slot of {max_len} tokens fits: "
+                              f"{per_slot/2**30:.2f} GiB per slot, {free_bytes/2**30:.1f} GiB free")
+        return fits
+    if need(requested) > free_bytes:
+        raise MemoryError(
+            f"{requested} slots x {max_len} tokens need {need(requested)/2**30:.1f} GiB "
+            f"(KV {requested*per_slot/2**30:.1f} + workspace + reserve) but only {free_bytes/2**30:.1f} GiB "
+            f"is free after loading weights; at most {fits} slots fit. Lower max_slots or max_len, "
+            f"or pass max_slots=0 to size automatically.")
+    return requested
+
+
 class Engine:
     def __init__(self, model: Transformer, max_slots: int = 64, max_len: int = 2048,
                  device: str = "cuda", dtype=torch.bfloat16):
+        """max_slots=0 sizes the KV cache to the free GPU memory."""
         self.m = model.to(device=device, dtype=dtype).eval()
         cfg = model.cfg
         self.cfg = cfg
+        if str(device).startswith("cuda"):
+            free, total = torch.cuda.mem_get_info(torch.device(device))
+            max_slots = plan_kv_slots(cfg, max_len, max_slots, free, total, dtype)
+        elif max_slots == 0:
+            raise ValueError("max_slots=0 (auto) needs a CUDA device")
         self.max_slots, self.max_len = max_slots, max_len
         shape = (max_slots, cfg.n_kv_heads, max_len, cfg.head_dim)
         self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(cfg.n_layers)]
@@ -56,8 +108,7 @@ class Engine:
         self.queue: Queue[Request] = Queue()
         self.device = device
         self.steps = 0
-        kv_bytes = 2 * cfg.n_layers * max_slots * cfg.n_kv_heads * max_len * cfg.head_dim * 2
-        self.kv_gib = kv_bytes / 2**30
+        self.kv_gib = max_slots * kv_bytes_per_slot(cfg, max_len, dtype) / 2**30
 
     # ---- public -------------------------------------------------------------
     def submit(self, req: Request) -> Request:
